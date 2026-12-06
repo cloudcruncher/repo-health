@@ -1,0 +1,63 @@
+name: Repo health
+
+on:
+  schedule:
+    - cron: "37 7 * * *"   # daily 07:37 UTC, off the :00 mark
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: health
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    env:
+      OWNER: ${{ github.repository_owner }}
+      GITHUB_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Unit tests
+        run: python3 -m unittest -v
+      - name: Check repos
+        run: |
+          set +e
+          python3 repo_health.py > report.md
+          echo "rc=$?" >> "$GITHUB_ENV"
+      - name: Open, update or close the health issue
+        run: |
+          # Problem keys are hidden lines the checker writes, one per problem.
+          rows() { grep '^<!-- problem:' | sort; }
+          n=$(gh issue list --label repo-health --state open --json number -q '.[0].number')
+          problems=$(rows < report.md)
+          if [ "$rc" = 1 ] && grep -q '^## Problems' report.md; then
+            if [ -z "$n" ]; then
+              gh label create repo-health --color d73a4a 2>/dev/null || true
+              gh issue create --label repo-health --title "Repo health: problems found" --body-file report.md
+            else
+              # Comment (which emails you) only when the set of problems changes.
+              old=$(gh issue view "$n" --json body -q .body | rows)
+              gh issue edit "$n" --body-file report.md
+              if [ "$old" != "$problems" ]; then
+                gh issue comment "$n" --body "Problems changed:"$'\n\n'"$(sed -n '/^## Problems/,/^## All checks/p' report.md | grep -v '^<!--' | sed '$d')"
+              fi
+            fi
+          elif [ "$rc" = 0 ] && [ -n "$n" ]; then
+            gh issue comment "$n" --body "All checks passing again."
+            gh issue close "$n"
+          fi
+      - name: Fail on a checker crash
+        if: env.rc != '0' && env.rc != '1'
+        run: exit 1
